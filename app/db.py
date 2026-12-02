@@ -70,6 +70,98 @@ CREATE TABLE IF NOT EXISTS instructions (
 CREATE INDEX IF NOT EXISTS idx_instructions_diorama_status
     ON instructions (diorama_id, status, seq);
 CREATE INDEX IF NOT EXISTS idx_blocks_diorama ON blocks (diorama_id);
+
+-- ------------------------------------------------------------------ spare
+-- One spare-parts table per diorama.  Registering the row *enables* the
+-- spare flow for that landscape; dioramas without a row keep the original
+-- instruction-only process.
+CREATE TABLE IF NOT EXISTS spare_tables (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    diorama_id  INTEGER NOT NULL UNIQUE REFERENCES dioramas(id) ON DELETE CASCADE,
+    created_at  TEXT NOT NULL
+);
+
+-- Each spare piece has a unique serial number within its landscape.
+CREATE TABLE IF NOT EXISTS spare_parts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    diorama_id  INTEGER NOT NULL REFERENCES dioramas(id) ON DELETE CASCADE,
+    table_id    INTEGER NOT NULL REFERENCES spare_tables(id) ON DELETE CASCADE,
+    part_no     TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE (diorama_id, part_no)
+);
+
+-- Compatibility edges: a spare part can replace one or more lamp panels.
+-- The registration form normally gives one panel per piece; a list is also
+-- accepted for multi-compatible spares.
+CREATE TABLE IF NOT EXISTS spare_part_panels (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    part_id     INTEGER NOT NULL REFERENCES spare_parts(id) ON DELETE CASCADE,
+    panel_id    INTEGER NOT NULL REFERENCES panels(id) ON DELETE CASCADE,
+    UNIQUE (part_id, panel_id)
+);
+
+-- The current 1:1 pairing.  One row per paired panel AND per paired part
+-- (both UNIQUE).  status='allocated' is a provisional 预配 that 调件 may
+-- move; status='claimed' is a 领件 lock that no rematch may touch.
+CREATE TABLE IF NOT EXISTS spare_pairings (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    diorama_id  INTEGER NOT NULL REFERENCES dioramas(id) ON DELETE CASCADE,
+    panel_id    INTEGER NOT NULL REFERENCES panels(id) ON DELETE CASCADE,
+    part_id     INTEGER NOT NULL REFERENCES spare_parts(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL DEFAULT 'allocated'
+                CHECK (status IN ('allocated', 'claimed')),
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    claimed_at  TEXT,
+    UNIQUE (diorama_id, panel_id),
+    UNIQUE (diorama_id, part_id)
+);
+
+-- Every 申领 (allocation request) is retained, even when a later 调件 moves
+-- the provisional pair.  `seq` is the ledger order inside the diorama.
+CREATE TABLE IF NOT EXISTS spare_requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    diorama_id  INTEGER NOT NULL REFERENCES dioramas(id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,
+    panel_id    INTEGER NOT NULL REFERENCES panels(id) ON DELETE CASCADE,
+    note        TEXT,
+    created_at  TEXT NOT NULL,
+    UNIQUE (diorama_id, seq)
+);
+
+-- 领件 records: the auditable pickup ledger used by 换片报工 to find the
+-- part actually handed to the crew for a panel (survives replanning).
+CREATE TABLE IF NOT EXISTS spare_claims (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    diorama_id  INTEGER NOT NULL REFERENCES dioramas(id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,
+    panel_id    INTEGER NOT NULL REFERENCES panels(id) ON DELETE CASCADE,
+    part_id     INTEGER NOT NULL REFERENCES spare_parts(id) ON DELETE CASCADE,
+    part_no     TEXT NOT NULL,
+    note        TEXT,
+    created_at  TEXT NOT NULL,
+    UNIQUE (diorama_id, seq)
+);
+
+-- Unified 入账流水: allocate / reassign / claim / register events share one
+-- monotonic per-diorama sequence, so interleaved operations take effect in
+-- committed entry order.  detail_json keeps before/after pairings for 调件.
+CREATE TABLE IF NOT EXISTS spare_ledger (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    diorama_id  INTEGER NOT NULL REFERENCES dioramas(id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,
+    kind        TEXT NOT NULL
+                CHECK (kind IN ('register', 'allocate', 'reassign', 'claim')),
+    detail_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    UNIQUE (diorama_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_spare_parts_diorama ON spare_parts (diorama_id);
+CREATE INDEX IF NOT EXISTS idx_spare_pairings_diorama ON spare_pairings (diorama_id);
+CREATE INDEX IF NOT EXISTS idx_spare_claims_panel ON spare_claims (diorama_id, panel_id);
+CREATE INDEX IF NOT EXISTS idx_spare_requests_panel ON spare_requests (diorama_id, panel_id);
 """
 
 

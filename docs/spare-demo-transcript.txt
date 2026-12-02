@@ -1,0 +1,155 @@
+==============================================================================
+备件配发全流程演示：多步调件 + 拿旧号领件 + 报工查领件
+==============================================================================
+
+→ POST /dioramas  {"name": "备件演练·多步调件", "shades": [{"name": "检修台罩"}], "panels": [{"name": "P1"}, {"name": "P2"}, {"name": "P3"}, {"name": "P4"}], "blocks": []}
+← 201
+  [PASS] 录入景观（4 片灯片、无遮挡）
+  [PASS] 新景观默认未启用备件表
+
+→ POST /dioramas/1/spare-table  {"parts": [{"part_no": "A", "panels": ["P1", "P2", "P3", "P4"]}]}
+← 201
+  [PASS] 登记备件表：A 可替换 P1-P4
+  [PASS] 备件表含 1 枚备件
+
+→ POST /dioramas/1/broken-panels  {"panels": ["P1"]}
+← 200
+
+→ POST /dioramas/1/spare-allocations  {"panel": "P1"}
+← 200
+  [PASS] 申领 P1 返回预配备件号 A
+  [PASS] 首次配对无需改动旧配对
+
+→ POST /dioramas/1/broken-panels  {"panels": ["P2"]}
+← 200
+
+→ POST /dioramas/1/spare-allocations  {"panel": "P2"}
+← 409
+  [PASS] P2 申领配不齐 -> 409 缺料
+  [PASS] 缺料明细指出 P2
+  [PASS] 原配对照留：当前配对仍是 P1-A
+
+→ POST /dioramas/1/spare-parts  {"part_no": "B", "panel": "P1"}
+← 201
+  [PASS] 逐枚补登专用备件 B（兼容 P1）
+
+→ POST /dioramas/1/spare-reassign  {"note": "给追加的 P2 腾 A"}
+← 200
+  [PASS] 调件 #1 成功
+  [PASS] 调件 #1 只改动 1 对旧配对（最小）
+  [PASS] 调件 #1 变动为 P1: A→B（实际 [('P1', 'A', 'B')]）
+  [PASS] 调件 #1 后配对 P1-B / P2-A（A 腾给 P2）
+
+→ POST /dioramas/1/broken-panels  {"panels": ["P3"]}
+← 200
+
+→ POST /dioramas/1/spare-allocations  {"panel": "P3"}
+← 409
+  [PASS] P3 申领缺料（A 已配 P2，P2 无替代）
+
+→ POST /dioramas/1/spare-parts  {"part_no": "C", "panel": "P2"}
+← 201
+  [PASS] 逐枚补登专用备件 C（兼容 P2）
+
+→ POST /dioramas/1/spare-reassign  {}
+← 200
+  [PASS] 调件 #2 只改动 1 对旧配对
+  [PASS] 调件 #2 变动为 P2: A→C（实际 [('P2', 'A', 'C')]）
+  [PASS] 调件 #2 后配对 P1-B / P2-C / P3-A
+
+→ POST /dioramas/1/broken-panels  {"panels": ["P4"]}
+← 200
+
+→ POST /dioramas/1/spare-allocations  {"panel": "P4"}
+← 409
+  [PASS] P4 申领缺料（A 已配 P3，P3 无替代）
+
+→ POST /dioramas/1/spare-parts  {"part_no": "D", "panel": "P3"}
+← 201
+  [PASS] 逐枚补登专用备件 D（兼容 P3）
+
+→ POST /dioramas/1/spare-reassign  {}
+← 200
+  [PASS] 调件 #3 只改动 1 对旧配对
+  [PASS] 调件 #3 变动为 P3: A→D（实际 [('P3', 'A', 'D')]）
+  [PASS] 三步调件后最终配对 {'P1': 'B', 'P2': 'C', 'P3': 'D', 'P4': 'A'}（实际 {'P1': 'B', 'P2': 'C', 'P3': 'D', 'P4': 'A'}）
+
+→ POST /dioramas/1/spare-claims  {"panel": "P3", "part_no": "A", "note": "按旧号来领"}
+← 409
+  [PASS] 拿旧号 A 领 P3 被退回 409
+  [PASS] 退回响应给出 P3 当前配对 D
+  [PASS] 退回响应携带完整当前配对
+
+→ POST /dioramas/1/spare-claims  {"panel": "P3", "part_no": "D"}
+← 200
+  [PASS] 领件 P3+D 成功并生成领件记录 seq=12
+
+→ POST /dioramas/1/spare-claims  {"panel": "P4", "part_no": "A"}
+← 200
+  [PASS] 领件 P4+A 成功并生成领件记录 seq=13
+
+→ POST /dioramas/1/spare-claims  {"panel": "P1", "part_no": "B"}
+← 200
+  [PASS] 领件 P1+B 成功并生成领件记录 seq=14
+
+→ POST /dioramas/1/spare-claims  {"panel": "P2", "part_no": "C"}
+← 200
+  [PASS] 领件 P2+C 成功并生成领件记录 seq=15
+
+→ POST /dioramas/1/spare-reassign  {}
+← 200
+  [PASS] 全部领走后再调件：0 变动（已领件锁定给原灯片）
+  [PASS] 所有配对状态均为 claimed
+
+→ POST /dioramas/1/spare-claims  {"panel": "P1", "part_no": "A"}
+← 409
+  [PASS] P1 拿最早旧号 A 领件仍被退回，并提示当前配对 B
+
+→ POST /dioramas/1/spare-claims  {"panel": "P1", "part_no": "B"}
+← 200
+  [PASS] 重复领件幂等返回原记录
+
+→ GET /dioramas/1/spare-table
+← 200
+  [PASS] 备件表视图中恰有 4 条领件记录（重复领件不新增）
+  [PASS] 入账流水 seq 单调唯一：[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+
+→ GET /dioramas/1/next
+← 200
+
+→ POST /dioramas/1/instructions/7/report
+← 200
+
+→ GET /dioramas/1/next
+← 200
+
+→ POST /dioramas/1/instructions/8/report
+← 200
+
+→ GET /dioramas/1/next
+← 200
+
+→ POST /dioramas/1/instructions/9/report
+← 200
+
+→ GET /dioramas/1/next
+← 200
+
+→ POST /dioramas/1/instructions/10/report
+← 200
+
+→ GET /dioramas/1/next
+← 200
+  [PASS] 换片报工 P1 查到领件记录 B（实际 (200, 'B', True)）
+  [PASS] 换片报工 P2 查到领件记录 C（实际 (200, 'C', True)）
+  [PASS] 换片报工 P3 查到领件记录 D（实际 (200, 'D', True)）
+  [PASS] 换片报工 P4 查到领件记录 A（实际 (200, 'A', True)）
+
+→ GET /dioramas/1
+← 200
+  [PASS] 四片灯片全部报更换完成
+  [PASS] 景观详情标记备件表已启用
+
+==============================================================================
+DEMO OK: 多步调件 / 缺料留原配 / 旧号退回 / 锁定 / 报工查领件 全部验证通过
+==============================================================================

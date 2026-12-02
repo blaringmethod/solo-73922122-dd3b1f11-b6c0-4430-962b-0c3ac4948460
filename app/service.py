@@ -16,6 +16,7 @@ from .planner import (
     build_plan,
     find_cycle,
 )
+from .spare import MatchingImpossible, minimum_change_matching
 
 ACTION_LABELS = {
     "remove_shade": "取下罩件",
@@ -424,10 +425,14 @@ class DioramaService:
                 (diorama_id,),
             )
         ]
+        spare_enabled = conn.execute(
+            "SELECT 1 FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+        ).fetchone() is not None
         return {
             "diorama_id": diorama_id,
             "name": row["name"],
             "created_at": row["created_at"],
+            "spare_table_enabled": spare_enabled,
             "shades": shades,
             "panels": panels,
             "blocks": blocks,
@@ -580,6 +585,28 @@ class DioramaService:
                 """,
                 (diorama_id, seq),
             ).fetchone()
+            spare_enabled = conn.execute(
+                "SELECT 1 FROM spare_tables WHERE diorama_id = ?",
+                (diorama_id,),
+            ).fetchone() is not None
+            # After the spare table is enabled, a 换片报工 must surface the
+            # 领件 record for that panel.  The claim is keyed by panel id, so
+            # cancelling/replanning instructions (new seq) never orphans it.
+            spare_claim = None
+            if row["action"] == "replace_panel" and spare_enabled:
+                claim_row = conn.execute(
+                    """
+                    SELECT c.*, p.name AS panel_name, sp.part_no AS part_no
+                    FROM spare_claims c
+                    JOIN panels p ON p.id = c.panel_id
+                    JOIN spare_parts sp ON sp.id = c.part_id
+                    WHERE c.diorama_id = ? AND c.panel_id = ?
+                    ORDER BY c.seq DESC, c.id DESC LIMIT 1
+                    """,
+                    (diorama_id, row["target_id"]),
+                ).fetchone()
+                if claim_row is not None:
+                    spare_claim = self._claim_dict(claim_row)
             result = {
                 "seq": seq,
                 "action": row["action"],
@@ -591,6 +618,8 @@ class DioramaService:
                 "reported_at": now,
                 "report_note": report_note,
                 "message": message,
+                "spare_table_enabled": spare_enabled,
+                "spare_claim": spare_claim,
                 "next": (
                     {
                         "seq": following["seq"],
@@ -654,3 +683,821 @@ class DioramaService:
                         "blocking_shade": blocker.name,
                     },
                 )
+
+    # ============================================================ spare parts
+    # The spare flow is opt-in per diorama: a row in ``spare_tables`` means
+    # the landscape has a registered 备件表 and the allocation/claim API
+    # below is active.  Dioramas without that row keep the original process.
+
+    @staticmethod
+    def _next_spare_seq(conn: sqlite3.Connection, diorama_id: int) -> int:
+        return conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM spare_ledger "
+            "WHERE diorama_id = ?",
+            (diorama_id,),
+        ).fetchone()[0]
+
+    @staticmethod
+    def _claim_dict(row: sqlite3.Row) -> dict:
+        return {
+            "claim_id": row["id"],
+            "seq": row["seq"],
+            "panel_id": row["panel_id"],
+            "panel": row["panel_name"] if "panel_name" in row.keys() else None,
+            "part_id": row["part_id"],
+            "part_no": row["part_no"],
+            "note": row["note"],
+            "claimed_at": row["created_at"],
+        }
+
+    @staticmethod
+    def _pairing_dict(row: sqlite3.Row) -> dict:
+        return {
+            "pairing_id": row["id"],
+            "panel_id": row["panel_id"],
+            "panel": row["panel_name"],
+            "part_id": row["part_id"],
+            "part_no": row["part_no"],
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "claimed_at": row["claimed_at"],
+        }
+
+    def _pairing_list(self, conn: sqlite3.Connection, diorama_id: int) -> list[dict]:
+        rows = conn.execute(
+            """
+            SELECT sp.*, p.name AS panel_name, s.part_no AS part_no
+            FROM spare_pairings sp
+            JOIN panels p ON p.id = sp.panel_id
+            JOIN spare_parts s ON s.id = sp.part_id
+            WHERE sp.diorama_id = ?
+            ORDER BY p.id
+            """,
+            (diorama_id,),
+        ).fetchall()
+        return [self._pairing_dict(row) for row in rows]
+
+    def _claim_list(self, conn: sqlite3.Connection, diorama_id: int) -> list[dict]:
+        rows = conn.execute(
+            """
+            SELECT c.*, p.name AS panel_name
+            FROM spare_claims c
+            JOIN panels p ON p.id = c.panel_id
+            WHERE c.diorama_id = ?
+            ORDER BY c.seq, c.id
+            """,
+            (diorama_id,),
+        ).fetchall()
+        return [self._claim_dict(row) for row in rows]
+
+    def _spare_view(self, conn: sqlite3.Connection, diorama_id: int) -> dict:
+        table = conn.execute(
+            "SELECT * FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+        ).fetchone()
+        parts = []
+        for row in conn.execute(
+            "SELECT * FROM spare_parts WHERE diorama_id = ? ORDER BY id",
+            (diorama_id,),
+        ):
+            compatible = [
+                name
+                for (name,) in conn.execute(
+                    """
+                    SELECT p.name FROM spare_part_panels e
+                    JOIN panels p ON p.id = e.panel_id
+                    WHERE e.part_id = ? ORDER BY p.id
+                    """,
+                    (row["id"],),
+                )
+            ]
+            parts.append(
+                {
+                    "part_id": row["id"],
+                    "part_no": row["part_no"],
+                    "compatible_panels": compatible,
+                    "created_at": row["created_at"],
+                }
+            )
+        ledger = [
+            {
+                "seq": row["seq"],
+                "kind": row["kind"],
+                "detail": json.loads(row["detail_json"]),
+                "created_at": row["created_at"],
+            }
+            for row in conn.execute(
+                "SELECT * FROM spare_ledger WHERE diorama_id = ? ORDER BY seq",
+                (diorama_id,),
+            )
+        ]
+        pairing = self._pairing_list(conn, diorama_id)
+        claims = self._claim_list(conn, diorama_id)
+        requests = [
+            {
+                "seq": row["seq"],
+                "panel_id": row["panel_id"],
+                "panel": row["panel_name"],
+                "note": row["note"],
+                "created_at": row["created_at"],
+            }
+            for row in conn.execute(
+                """
+                SELECT r.*, p.name AS panel_name
+                FROM spare_requests r
+                JOIN panels p ON p.id = r.panel_id
+                WHERE r.diorama_id = ?
+                ORDER BY r.seq, r.id
+                """,
+                (diorama_id,),
+            )
+        ]
+        return {
+            "diorama_id": diorama_id,
+            "enabled": table is not None,
+            "table_id": table["id"] if table else None,
+            "created_at": table["created_at"] if table else None,
+            "parts": parts,
+            "pairing": pairing,
+            "requests": requests,
+            "claims": claims,
+            "ledger": ledger,
+            "summary": {
+                "parts": len(parts),
+                "requests": len(requests),
+                "paired_panels": len(pairing),
+                "claimed_parts": sum(1 for item in pairing if item["status"] == "claimed"),
+                "claim_records": len(claims),
+                "ledger_entries": len(ledger),
+            },
+        }
+
+    @staticmethod
+    def _parse_part_items(payload_items: Any) -> list[tuple[str, list[str]]]:
+        if not isinstance(payload_items, list) or not payload_items:
+            raise ServiceError(422, "备件表至少登记一枚备件（parts 非空）")
+        parsed: list[tuple[str, list[str]]] = []
+        seen: set[str] = set()
+        for item in payload_items:
+            if not isinstance(item, dict):
+                raise ServiceError(422, "每枚备件必须是对象：{part_no, panel|panels}")
+            part_no = str(item.get("part_no") or "").strip()
+            if not part_no:
+                raise ServiceError(422, "备件唯一编号 part_no 不能为空")
+            if len(part_no) > 120:
+                raise ServiceError(422, f"备件编号「{part_no}」过长")
+            if part_no in seen:
+                raise ServiceError(422, f"同一批登记中备件编号重复: {part_no}")
+            seen.add(part_no)
+            names: list[str] = []
+            single = item.get("panel")
+            if single:
+                names.append(str(single).strip())
+            raw_panels = item.get("panels")
+            if isinstance(raw_panels, str):
+                raw_panels = [raw_panels]
+            if isinstance(raw_panels, list):
+                for name in raw_panels:
+                    if name:
+                        names.append(str(name).strip())
+            names = [n for n in dict.fromkeys(names) if n]
+            if not names:
+                raise ServiceError(
+                    422,
+                    f"备件「{part_no}」必须填写能替换的灯片（panel 或 panels）",
+                )
+            parsed.append((part_no, names))
+        return parsed
+
+    def _register_items(
+        self, conn: sqlite3.Connection, diorama_id: int, items: list[tuple[str, list[str]]]
+    ) -> dict:
+        """Insert spare pieces + compatibility edges; call inside a txn."""
+        now = _now()
+        table = conn.execute(
+            "SELECT * FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+        ).fetchone()
+        if table is None:
+            table_id = conn.execute(
+                "INSERT INTO spare_tables (diorama_id, created_at) VALUES (?, ?)",
+                (diorama_id, now),
+            ).lastrowid
+        else:
+            table_id = table["id"]
+
+        panels_by_name = {
+            row["name"]: row
+            for row in conn.execute(
+                "SELECT id, name, status FROM panels WHERE diorama_id = ?",
+                (diorama_id,),
+            )
+        }
+        # Validate everything before inserting any part (atomic registration).
+        for part_no, panel_names in items:
+            if conn.execute(
+                "SELECT 1 FROM spare_parts WHERE diorama_id = ? AND part_no = ?",
+                (diorama_id, part_no),
+            ).fetchone():
+                raise ServiceError(
+                    409,
+                    f"备件编号「{part_no}」已在备件表中：每枚备件的唯一编号不可重复",
+                )
+            unknown = [name for name in panel_names if name not in panels_by_name]
+            if unknown:
+                raise ServiceError(
+                    422,
+                    f"备件「{part_no}」标注可替换的灯片未在该景观登记: {unknown}",
+                )
+
+        added: list[str] = []
+        for part_no, panel_names in items:
+            part_id = conn.execute(
+                "INSERT INTO spare_parts (diorama_id, table_id, part_no, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (diorama_id, table_id, part_no, now),
+            ).lastrowid
+            for name in panel_names:
+                conn.execute(
+                    "INSERT OR IGNORE INTO spare_part_panels (part_id, panel_id) "
+                    "VALUES (?, ?)",
+                    (part_id, panels_by_name[name]["id"]),
+                )
+            added.append(part_no)
+
+        seq = self._next_spare_seq(conn, diorama_id)
+        conn.execute(
+            "INSERT INTO spare_ledger (diorama_id, seq, kind, detail_json, created_at) "
+            "VALUES (?, ?, 'register', ?, ?)",
+            (
+                diorama_id,
+                seq,
+                json.dumps({"added": added, "count": len(added)}, ensure_ascii=False),
+                now,
+            ),
+        )
+        return self._spare_view(conn, diorama_id)
+
+    def register_spare_table(self, diorama_id: int, payload: dict) -> dict:
+        """登记一份备件表（可重复调用以逐枚补登；编号冲突整体拒绝）。"""
+        items = self._parse_part_items(payload.get("parts"))
+        with self.db.transaction() as conn:
+            self._require_diorama(conn, diorama_id)
+            view = self._register_items(conn, diorama_id, items)
+            view["entry_seq"] = view["ledger"][-1]["seq"] if view["ledger"] else None
+            view["message"] = f"备件表已登记，本次录入 {len(items)} 枚备件"
+            return view
+
+    def add_spare_part(self, diorama_id: int, payload: dict) -> dict:
+        """逐枚登记一枚备件（POST /spare-parts）。"""
+        item = {
+            "part_no": payload.get("part_no"),
+            "panel": payload.get("panel"),
+            "panels": payload.get("panels"),
+        }
+        items = self._parse_part_items([item])
+        with self.db.transaction() as conn:
+            self._require_diorama(conn, diorama_id)
+            view = self._register_items(conn, diorama_id, items)
+            view["entry_seq"] = view["ledger"][-1]["seq"] if view["ledger"] else None
+            view["message"] = f"备件「{items[0][0]}」已逐枚登记"
+            return view
+
+    def get_spare_table(self, diorama_id: int) -> dict:
+        with self.db.reader() as conn:
+            self._require_diorama(conn, diorama_id)
+            if conn.execute(
+                "SELECT 1 FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+            ).fetchone() is None:
+                raise ServiceError(
+                    404,
+                    {
+                        "message": "该景观尚未登记备件表，备件配发流程未启用；"
+                        "换片仍按原指令流程进行",
+                        "spare_table_enabled": False,
+                    },
+                )
+            return self._spare_view(conn, diorama_id)
+
+    def list_spare_claims(self, diorama_id: int) -> dict:
+        with self.db.reader() as conn:
+            self._require_diorama(conn, diorama_id)
+            return {
+                "diorama_id": diorama_id,
+                "spare_table_enabled": conn.execute(
+                    "SELECT 1 FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+                ).fetchone()
+                is not None,
+                "claims": self._claim_list(conn, diorama_id),
+            }
+
+    # ------------------------------------------------------- matching / rematch
+    def _spare_matching_context(self, conn: sqlite3.Connection, diorama_id: int):
+        panel_rows = {
+            row["id"]: row
+            for row in conn.execute(
+                "SELECT id, name, status FROM panels WHERE diorama_id = ? ORDER BY id",
+                (diorama_id,),
+            )
+        }
+        part_rows = conn.execute(
+            "SELECT id, part_no FROM spare_parts WHERE diorama_id = ? ORDER BY id",
+            (diorama_id,),
+        ).fetchall()
+        part_ids = [row["id"] for row in part_rows]
+        part_no = {row["id"]: row["part_no"] for row in part_rows}
+        compatible: dict[int, set[int]] = {pid: set() for pid in panel_rows}
+        for row in conn.execute(
+            """
+            SELECT e.panel_id AS panel_id, e.part_id AS part_id
+            FROM spare_part_panels e
+            JOIN spare_parts sp ON sp.id = e.part_id
+            WHERE sp.diorama_id = ?
+            """,
+            (diorama_id,),
+        ):
+            compatible.setdefault(row["panel_id"], set()).add(row["part_id"])
+        pair_rows = conn.execute(
+            "SELECT * FROM spare_pairings WHERE diorama_id = ?", (diorama_id,)
+        ).fetchall()
+        current = {row["panel_id"]: row["part_id"] for row in pair_rows}
+        locked = {
+            row["panel_id"]: row["part_id"]
+            for row in pair_rows
+            if row["status"] == "claimed"
+        }
+        requested = [
+            row["panel_id"]
+            for row in conn.execute(
+                "SELECT DISTINCT panel_id FROM spare_requests "
+                "WHERE diorama_id = ? ORDER BY panel_id",
+                (diorama_id,),
+            )
+        ]
+        return panel_rows, part_ids, part_no, compatible, current, locked, requested
+
+    @staticmethod
+    def _change_dicts(result, panel_names: dict[int, str], part_no: dict[int, str]):
+        changes = []
+        for change in result.changes:
+            if change.kind == "kept":
+                continue
+            changes.append(
+                {
+                    "kind": change.kind,
+                    "panel_id": change.panel_id,
+                    "panel": panel_names[change.panel_id],
+                    "old_part_no": (
+                        part_no.get(change.old_part_id)
+                        if change.old_part_id is not None
+                        else None
+                    ),
+                    "new_part_no": part_no[change.new_part_id],
+                }
+            )
+        return changes
+
+    def _rematch(
+        self,
+        conn: sqlite3.Connection,
+        diorama_id: int,
+        include_panel_id: int | None = None,
+    ):
+        """Compute the optimal pairing and persist it (provisional rows only).
+
+        Raises ``ServiceError(409, shortage)`` before any write when the full
+        demand cannot be covered; the existing pairing is then left intact.
+        """
+        (
+            panel_rows,
+            part_ids,
+            part_no,
+            compatible,
+            current,
+            locked,
+            requested,
+        ) = self._spare_matching_context(conn, diorama_id)
+
+        demand = {pid for pid in requested if panel_rows[pid]["status"] == "broken"}
+        if include_panel_id is not None:
+            demand.add(include_panel_id)
+        demand = sorted(demand)
+
+        try:
+            result = minimum_change_matching(
+                demand, compatible, part_ids, current, locked
+            )
+        except MatchingImpossible as exc:
+            missing = [
+                panel_rows[pid]["name"]
+                for pid in exc.missing_panel_ids
+                if pid in panel_rows
+            ]
+            raise ServiceError(
+                409,
+                {
+                    "message": (
+                        f"备件配不齐：灯片 {missing} 没有可覆盖全部申领的兼容备件；"
+                        "本次调件/申领未生效，原配对照保持不变"
+                    ),
+                    "error": "shortage",
+                    "missing_panels": missing,
+                    "current_pairing": self._pairing_list(conn, diorama_id),
+                    "compatible": {
+                        panel_rows[pid]["name"]: sorted(
+                            part_no[sid]
+                            for sid in compatible.get(pid, set())
+                            if sid in part_no
+                        )
+                        for pid in demand
+                    },
+                },
+            ) from exc
+
+        now = _now()
+        # Only provisional pairs are movable.  Claimed rows (locks) stay.
+        conn.execute(
+            "DELETE FROM spare_pairings WHERE diorama_id = ? AND status = 'allocated'",
+            (diorama_id,),
+        )
+        for panel_id, part_id in result.mapping.items():
+            if panel_id in locked and locked[panel_id] == part_id:
+                continue  # locked claimed row already represents this pair
+            conn.execute(
+                """
+                INSERT INTO spare_pairings
+                    (diorama_id, panel_id, part_id, status, created_at, updated_at)
+                VALUES (?, ?, ?, 'allocated', ?, ?)
+                """,
+                (diorama_id, panel_id, part_id, now, now),
+            )
+
+        panel_names = {pid: row["name"] for pid, row in panel_rows.items()}
+        changes = self._change_dicts(result, panel_names, part_no)
+        return result, changes, panel_names, part_no
+
+    def allocate_spare(self, diorama_id: int, payload: dict) -> dict:
+        """申领：为一片待换灯片配发（预配）一枚备件号。
+
+        The 申领 itself is always recorded (every request is retained and
+        takes its 入账 seq).  The global minimal-change rematch runs as part
+        of the allocation, so adding demand may move *unclaimed* old pairs;
+        claimed pairs are locked.  If full coverage is impossible we report
+        缺料 (409) and leave the current pairing untouched, but the pending
+        request stays on file for a later 调件 / 补登.
+        """
+        panel_name = str(payload.get("panel") or "").strip()
+        if not panel_name:
+            raise ServiceError(422, "申领必须填写灯片名称 panel")
+        note = payload.get("note")
+
+        conn = self.db.connect()
+        committed = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_diorama(conn, diorama_id)
+            if conn.execute(
+                "SELECT 1 FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+            ).fetchone() is None:
+                raise ServiceError(
+                    404,
+                    {
+                        "message": "该景观尚未登记备件表，备件流程未启用；请先登记备件表",
+                        "spare_table_enabled": False,
+                    },
+                )
+            panel = conn.execute(
+                "SELECT * FROM panels WHERE diorama_id = ? AND name = ?",
+                (diorama_id, panel_name),
+            ).fetchone()
+            if panel is None:
+                raise ServiceError(404, f"灯片「{panel_name}」未在该景观登记")
+            if panel["status"] == "replaced":
+                raise ServiceError(
+                    409, f"灯片「{panel_name}」已报更换完成，无需再申领备件"
+                )
+            if panel["status"] != "broken":
+                raise ServiceError(
+                    409,
+                    f"灯片「{panel_name}」当前不是待换（broken）状态；"
+                    "请先通过 broken-panels 登记坏片再申领",
+                )
+
+            # The 申领 enters the ledger before the matching attempt so its
+            # 入账 order is fixed relative to interleaved 调件/领件.
+            seq = self._next_spare_seq(conn, diorama_id)
+            now = _now()
+            conn.execute(
+                "INSERT INTO spare_requests (diorama_id, seq, panel_id, note, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (diorama_id, seq, panel["id"], note, now),
+            )
+
+            try:
+                result, changes, panel_names, part_no = self._rematch(
+                    conn, diorama_id, include_panel_id=panel["id"]
+                )
+            except ServiceError as exc:
+                # 缺料: keep the recorded 申领 as pending demand and commit
+                # the ledger entry; the pairing was never modified.
+                conn.execute(
+                    "INSERT INTO spare_ledger (diorama_id, seq, kind, detail_json, created_at)"
+                    " VALUES (?, ?, 'allocate', ?, ?)",
+                    (
+                        diorama_id,
+                        seq,
+                        json.dumps(
+                            {
+                                "panel": panel_name,
+                                "status": "shortage",
+                                "shortage_detail": exc.detail,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+                committed = True
+                raise
+
+            assigned_part_id = result.mapping[panel["id"]]
+            assigned_part_no = part_no[assigned_part_id]
+            moved = [item for item in changes if item["kind"] == "moved"]
+            new_pairs = [item for item in changes if item["kind"] == "new"]
+            pairing = self._pairing_list(conn, diorama_id)
+            current_item = next(
+                item for item in pairing if item["panel"] == panel_name
+            )
+
+            conn.execute(
+                "INSERT INTO spare_ledger (diorama_id, seq, kind, detail_json, created_at)"
+                " VALUES (?, ?, 'allocate', ?, ?)",
+                (
+                    diorama_id,
+                    seq,
+                    json.dumps(
+                        {
+                            "panel": panel_name,
+                            "part_no": assigned_part_no,
+                            "status": current_item["status"],
+                            "changed_count": result.moved_count,
+                            "moved": moved,
+                            "new_pairs": new_pairs,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+            if moved:
+                message = (
+                    f"已为灯片「{panel_name}」预配备件「{assigned_part_no}」；"
+                    f"本次配发按最小改动调件 {result.moved_count} 对旧配对"
+                )
+            elif current_item["status"] == "claimed":
+                message = (
+                    f"灯片「{panel_name}」的备件「{assigned_part_no}」已领走并锁定，"
+                    "申领返回原预配对"
+                )
+            else:
+                message = f"已为灯片「{panel_name}」预配备件「{assigned_part_no}」"
+            payload_out = {
+                "diorama_id": diorama_id,
+                "entry_seq": seq,
+                "panel": panel_name,
+                "part_no": assigned_part_no,
+                "allocation": current_item,
+                "changed_count": result.moved_count,
+                "reassigned": moved,
+                "new_pairs": new_pairs,
+                "pairing": pairing,
+                "message": message,
+            }
+            conn.execute("COMMIT")
+            committed = True
+            return payload_out
+        except Exception:
+            if not committed:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def reassign_spares(self, diorama_id: int, payload: dict | None = None) -> dict:
+        """调件：按当前全部申领重算最小改动配对（已领走的件不动）。"""
+        note = (payload or {}).get("note")
+        with self.db.transaction() as conn:
+            self._require_diorama(conn, diorama_id)
+            if conn.execute(
+                "SELECT 1 FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+            ).fetchone() is None:
+                raise ServiceError(
+                    404,
+                    {
+                        "message": "该景观尚未登记备件表，备件流程未启用",
+                        "spare_table_enabled": False,
+                    },
+                )
+            before = {
+                item["panel"]: item["part_no"]
+                for item in self._pairing_list(conn, diorama_id)
+            }
+            result, changes, _, _ = self._rematch(conn, diorama_id)
+            moved = [item for item in changes if item["kind"] == "moved"]
+            pairing = self._pairing_list(conn, diorama_id)
+            after = {item["panel"]: item["part_no"] for item in pairing}
+            seq = self._next_spare_seq(conn, diorama_id)
+            now = _now()
+            conn.execute(
+                "INSERT INTO spare_ledger (diorama_id, seq, kind, detail_json, created_at)"
+                " VALUES (?, ?, 'reassign', ?, ?)",
+                (
+                    diorama_id,
+                    seq,
+                    json.dumps(
+                        {
+                            "note": note,
+                            "changed_count": result.moved_count,
+                            "moved": moved,
+                            "before": before,
+                            "after": after,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+            if result.moved_count:
+                message = (
+                    f"调件完成：改动 {result.moved_count} 对旧配对"
+                    "（仅移动尚未领走的件，已领锁定）"
+                )
+            else:
+                message = "调件完成：当前配对已是最小改动方案，无旧配对变动"
+            return {
+                "diorama_id": diorama_id,
+                "entry_seq": seq,
+                "changed_count": result.moved_count,
+                "reassigned": moved,
+                "pairing": pairing,
+                "message": message,
+            }
+
+    def claim_spare(self, diorama_id: int, payload: dict) -> dict:
+        """领件：提交灯片名 + 备件号；与当前配对核对，不符则退回并给配对。"""
+        panel_name = str(payload.get("panel") or "").strip()
+        part_no = str(payload.get("part_no") or "").strip()
+        note = payload.get("note")
+        if not panel_name or not part_no:
+            raise ServiceError(422, "领件必须同时填写灯片 panel 和备件号 part_no")
+
+        with self.db.transaction() as conn:
+            self._require_diorama(conn, diorama_id)
+            if conn.execute(
+                "SELECT 1 FROM spare_tables WHERE diorama_id = ?", (diorama_id,)
+            ).fetchone() is None:
+                raise ServiceError(
+                    404,
+                    {
+                        "message": "该景观尚未登记备件表，备件流程未启用",
+                        "spare_table_enabled": False,
+                    },
+                )
+            panel = conn.execute(
+                "SELECT * FROM panels WHERE diorama_id = ? AND name = ?",
+                (diorama_id, panel_name),
+            ).fetchone()
+            if panel is None:
+                raise ServiceError(404, f"灯片「{panel_name}」未在该景观登记")
+
+            pairing = conn.execute(
+                """
+                SELECT sp.*, p.name AS panel_name, s.part_no AS part_no
+                FROM spare_pairings sp
+                JOIN panels p ON p.id = sp.panel_id
+                JOIN spare_parts s ON s.id = sp.part_id
+                WHERE sp.diorama_id = ? AND sp.panel_id = ?
+                """,
+                (diorama_id, panel["id"]),
+            ).fetchone()
+            current_pairing = self._pairing_list(conn, diorama_id)
+
+            def reject(message: str) -> None:
+                raise ServiceError(
+                    409,
+                    {
+                        "message": message,
+                        "error": "pair_mismatch",
+                        "submitted": {"panel": panel_name, "part_no": part_no},
+                        "current_pairing": current_pairing,
+                        "panel_pairing": (
+                            self._pairing_dict(pairing) if pairing is not None else None
+                        ),
+                    },
+                )
+
+            if pairing is None:
+                reject(
+                    f"领件退回：灯片「{panel_name}」当前没有预配备件，"
+                    "请先对该待换灯片申领；当前配对见 current_pairing"
+                )
+            if pairing["part_no"] != part_no:
+                reject(
+                    f"领件退回：灯片「{panel_name}」的当前配对备件号是"
+                    f"「{pairing['part_no']}」，提交的「{part_no}」对不上"
+                    "（可能已被调件）；请按当前配对领件，当前配对见 current_pairing"
+                )
+
+            # Exact match.  A repeated pickup of the same locked pair replays
+            # the original 领件记录 instead of creating a second one.
+            if pairing["status"] == "claimed":
+                existing = conn.execute(
+                    """
+                    SELECT c.*, p.name AS panel_name
+                    FROM spare_claims c JOIN panels p ON p.id = c.panel_id
+                    WHERE c.diorama_id = ? AND c.panel_id = ? AND c.part_id = ?
+                    ORDER BY c.seq DESC, c.id DESC LIMIT 1
+                    """,
+                    (diorama_id, panel["id"], pairing["part_id"]),
+                ).fetchone()
+                claim = self._claim_dict(existing) if existing is not None else None
+                return {
+                    "diorama_id": diorama_id,
+                    "idempotent": True,
+                    "claim": claim,
+                    "pairing": self._pairing_dict(pairing),
+                    "current_pairing": current_pairing,
+                    "message": f"备件「{part_no}」此前已领走，返回原领件记录",
+                }
+
+            now = _now()
+            conn.execute(
+                "UPDATE spare_pairings SET status = 'claimed', claimed_at = ?, "
+                "updated_at = ? WHERE id = ?",
+                (now, now, pairing["id"]),
+            )
+            seq = self._next_spare_seq(conn, diorama_id)
+            claim_id = conn.execute(
+                """
+                INSERT INTO spare_claims
+                    (diorama_id, seq, panel_id, part_id, part_no, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    diorama_id,
+                    seq,
+                    panel["id"],
+                    pairing["part_id"],
+                    part_no,
+                    note,
+                    now,
+                ),
+            ).lastrowid
+            conn.execute(
+                "INSERT INTO spare_ledger (diorama_id, seq, kind, detail_json, created_at)"
+                " VALUES (?, ?, 'claim', ?, ?)",
+                (
+                    diorama_id,
+                    seq,
+                    json.dumps(
+                        {
+                            "panel": panel_name,
+                            "part_no": part_no,
+                            "claim_id": claim_id,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+            claim_row = conn.execute(
+                """
+                SELECT c.*, p.name AS panel_name
+                FROM spare_claims c JOIN panels p ON p.id = c.panel_id
+                WHERE c.id = ?
+                """,
+                (claim_id,),
+            ).fetchone()
+            return {
+                "diorama_id": diorama_id,
+                "entry_seq": seq,
+                "idempotent": False,
+                "claim": self._claim_dict(claim_row),
+                "pairing": self._pairing_dict(
+                    conn.execute(
+                        """
+                        SELECT sp.*, p.name AS panel_name, s.part_no AS part_no
+                        FROM spare_pairings sp
+                        JOIN panels p ON p.id = sp.panel_id
+                        JOIN spare_parts s ON s.id = sp.part_id
+                        WHERE sp.id = ?
+                        """,
+                        (pairing["id"],),
+                    ).fetchone()
+                ),
+                "current_pairing": self._pairing_list(conn, diorama_id),
+                "message": (
+                    f"领件成功：备件「{part_no}」已领走并锁定给灯片「{panel_name}」，"
+                    "后续调件不会再移动该件"
+                ),
+            }
